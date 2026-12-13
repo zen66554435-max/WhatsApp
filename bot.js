@@ -139,10 +139,21 @@ app.listen(PORT, "0.0.0.0", () => console.log("Dashboard server listening on " +
 
 const client = new Client({
   authStrategy: new LocalAuth({ clientId: "zero-day-main", dataPath: "/app/.wwebjs_auth" }),
+  authTimeoutMs: 120000,
+  qrMaxRetries: 0,
   puppeteer: {
     executablePath: process.env.PUPPETEER_EXECUTABLE_PATH || "/usr/bin/chromium",
     headless: true,
-    args: ["--no-sandbox", "--disable-setuid-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-zygote"]
+    timeout: 120000,
+    args: [
+      "--no-sandbox",
+      "--disable-setuid-sandbox",
+      "--disable-dev-shm-usage",
+      "--disable-gpu",
+      "--disable-extensions",
+      "--disable-background-networking",
+      "--disable-features=site-per-process"
+    ]
   }
 });
 
@@ -160,6 +171,8 @@ async function sendHelp(chat) {
   );
 }
 
+client.on("loading_screen", (percent, message) => event("تحميل واتساب: " + percent + "% " + (message || "")));
+client.on("change_state", state => event("تغيرت حالة WhatsApp Web: " + state));
 client.on("qr", async qr => {
   clientState = "waiting_for_qr";
   latestQr = qr;
@@ -233,4 +246,7 @@ client.on("message", async msg => {
 });
 process.on("unhandledRejection", error => console.error("Unhandled rejection:", error));
 process.on("uncaughtException", error => { console.error("Uncaught exception:", error); process.exit(1); });
-client.initialize().catch(error => { clientState = "initialization_failed"; event("تعذر تشغيل واتساب: " + error.message); });
+client.initialize().catch(error => {
+  clientState = "initialization_failed";
+  event("تعذر تشغيل واتساب: " + (error && error.stack ? error.stack : String(error)));
+});
