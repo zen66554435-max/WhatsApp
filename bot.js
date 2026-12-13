@@ -31,6 +31,8 @@ const recentMessages = new Map();
 const linkFilter = new Map();
 const welcomeEnabled = new Map();
 const antiSpamEnabled = new Map();
+const botSettings = { morningEnabled: true, eveningEnabled: true, morningTime: "08:00", eveningTime: "20:00", morningMessage: "صباح الخير 🌤️\nنتمنى لكم يوماً مليئاً بالإنجازات — ZERO DAY", eveningMessage: "مساء الخير 🌙\nشكراً لوجودكم معنا — ZERO DAY", keywordReplies: [{ keyword: "السلام عليكم", reply: "وعليكم السلام ورحمة الله وبركاته 🌹" }, { keyword: "صباح الخير", reply: "صباح النور والسعادة ☀️" }] };
+const sentScheduleKeys = new Set();
 const loginAttempts = new Map();
 
 function event(message) {
@@ -120,6 +122,28 @@ app.post("/api/group-setting", requireAuth, async (req, res) => {
   store.set(id, value);
   event("تغيير إعداد مجموعة: " + chat.name);
   res.json({ ok: true });
+});
+
+app.get("/api/bot-settings", requireAuth, (_req, res) => res.json(botSettings));
+app.post("/api/bot-settings", requireAuth, (req, res) => {
+  const body = req.body || {};
+  const timeOk = v => typeof v === "string" && /^([01]\\d|2[0-3]):[0-5]\\d$/.test(v);
+  if (typeof body.morningEnabled !== "boolean" || typeof body.eveningEnabled !== "boolean" ||
+      !timeOk(body.morningTime) || !timeOk(body.eveningTime) ||
+      typeof body.morningMessage !== "string" || body.morningMessage.length > 1000 ||
+      typeof body.eveningMessage !== "string" || body.eveningMessage.length > 1000 ||
+      !Array.isArray(body.keywordReplies) || body.keywordReplies.length > 30 ||
+      body.keywordReplies.some(x => !x || typeof x.keyword !== "string" || !x.keyword.trim() || x.keyword.length > 80 || typeof x.reply !== "string" || x.reply.length > 500)) {
+    return res.status(400).json({ error: "تحقق من الأوقات والرسائل والكلمات؛ الحد الأقصى 30 قاعدة." });
+  }
+  Object.assign(botSettings, {
+    morningEnabled: body.morningEnabled, eveningEnabled: body.eveningEnabled,
+    morningTime: body.morningTime, eveningTime: body.eveningTime,
+    morningMessage: body.morningMessage, eveningMessage: body.eveningMessage,
+    keywordReplies: body.keywordReplies
+  });
+  event("تم حفظ إعدادات البوت");
+  res.json({ ok: true, settings: botSettings, persistence: "memory" });
 });
 app.post("/api/reconnect", requireAuth, async (_req, res) => {
   if (reconnecting) return res.status(409).json({ error: "إعادة الاتصال جارية بالفعل" });
@@ -240,6 +264,27 @@ client.on("authenticated", () => { clientState = "authenticated"; latestQr = nul
 client.on("auth_failure", message => { clientState = "auth_failure"; event("فشل المصادقة: " + message); });
 client.on("ready", () => { clientState = "ready"; latestQr = null; latestQrData = null; event("واتساب متصل وجاهز"); });
 client.on("disconnected", reason => { clientState = "disconnected"; event("انقطع واتساب: " + reason); });
+
+async function sendScheduledMessages() {
+  if (clientState !== "ready") return;
+  const chats = await client.getChats().catch(() => []);
+  const groups = chats.filter(c => c.isGroup);
+  const now = new Date();
+  const hhmm = now.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", hour12: false, timeZone: process.env.BOT_TIMEZONE || "Europe/Istanbul" });
+  const day = now.toLocaleDateString("en-CA", { timeZone: process.env.BOT_TIMEZONE || "Europe/Istanbul" });
+  for (const [kind, enabled, time, message] of [
+    ["morning", botSettings.morningEnabled, botSettings.morningTime, botSettings.morningMessage],
+    ["evening", botSettings.eveningEnabled, botSettings.eveningTime, botSettings.eveningMessage]
+  ]) {
+    const key = day + ":" + kind;
+    if (!enabled || hhmm !== time || sentScheduleKeys.has(key)) continue;
+    for (const chat of groups) await chat.sendMessage(message).catch(err => event("تعذر إرسال رسالة " + kind + " إلى " + chat.name + ": " + err.message));
+    sentScheduleKeys.add(key);
+    event("تم إرسال رسالة " + (kind === "morning" ? "الصباح" : "المساء") + " للمجموعات");
+  }
+}
+setInterval(() => sendScheduledMessages().catch(e => event("خطأ في جدولة الرسائل: " + e.message)), 30000);
+
 client.on("group_join", async notification => {
   try {
     const chat = await notification.getChat();
@@ -268,6 +313,10 @@ client.on("message", async msg => {
       await msg.delete(true).catch(() => {});
       await chat.sendMessage("🚫 نشر الروابط غير مسموح في هذه المجموعة.");
       return;
+    }
+    if (body && !admin) {
+      const matched = botSettings.keywordReplies.find(rule => body.toLocaleLowerCase().includes(rule.keyword.toLocaleLowerCase()));
+      if (matched) await chat.sendMessage(matched.reply).catch(() => {});
     }
     if (msg.hasMedia) {
       try {
