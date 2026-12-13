@@ -190,52 +190,57 @@ const client = new Client({
 const isLink = text => /https?:\/\/|www\.|chat\.whatsapp\.com\//i.test(text || "");
 const keyFor = (chatId, author) => chatId + ":" + author;
 
-async function inspectWithModeration(inputs) {
-  if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY غير مضبوط");
-  const response = await fetch("https://api.openai.com/v1/moderations", {
-    method: "POST",
-    headers: { "Authorization": "Bearer " + process.env.OPENAI_API_KEY, "Content-Type": "application/json" },
-    body: JSON.stringify({ model: "omni-moderation-latest", input: inputs }),
-    signal: AbortSignal.timeout(25000)
+
+const tf = require("@tensorflow/tfjs-node");
+const nsfwjs = require("nsfwjs");
+let nsfwModelPromise = null;
+function getNsfwModel() {
+  if (!nsfwModelPromise) nsfwModelPromise = nsfwjs.load().catch(error => {
+    nsfwModelPromise = null;
+    throw error;
   });
-  if (!response.ok) throw new Error("Moderation API HTTP " + response.status);
-  const data = await response.json();
-  if (!data.results?.length) throw new Error("Moderation API returned no result");
-  return data.results;
+  return nsfwModelPromise;
+}
+async function classifyImageBuffer(buffer) {
+  const model = await getNsfwModel();
+  const tensor = tf.node.decodeImage(buffer, 3);
+  try {
+    const predictions = await model.classify(tensor);
+    const scores = Object.fromEntries(predictions.map(p => [p.className, p.probability]));
+    const explicit = Math.max(scores.Porn || 0, scores.Hentai || 0);
+    return { flagged: explicit >= 0.80, scores };
+  } finally { tensor.dispose(); }
 }
 async function inspectMediaMessage(msg) {
-  if (!process.env.OPENAI_API_KEY) return { status: "disabled", reason: "OPENAI_API_KEY غير مضبوط" };
   const media = await msg.downloadMedia();
   if (!media?.data || !media.mimetype) return { status: "skipped", reason: "تعذر تنزيل الوسائط" };
   const mime = media.mimetype.toLowerCase();
   const isVideo = mime.startsWith("video/");
   if (!isVideo && !mime.startsWith("image/")) return { status: "skipped", reason: "نوع الوسائط غير مدعوم" };
   const raw = Buffer.from(media.data, "base64");
-  if (!raw.length || raw.length > 45 * 1024 * 1024) return { status: "skipped", reason: "حجم الوسائط خارج حد الفحص" };
-  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "zd-moderation-"));
+  if (!raw.length || raw.length > 30 * 1024 * 1024) return { status: "skipped", reason: "حجم الوسائط أكبر من حد الفحص" };
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "zd-nsfw-"));
   try {
     const source = path.join(dir, isVideo ? "source.mp4" : "source.bin");
     await fs.promises.writeFile(source, raw);
     const frames = [];
     if (isVideo) {
+      // Sample frames from the first 9 seconds. This is a basic scan, not full-motion analysis.
       for (let i = 0; i < 3; i++) {
         const output = path.join(dir, "frame-" + i + ".jpg");
-        await execFileAsync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-ss", String(i * 3), "-i", source, "-frames:v", "1", "-vf", "scale=640:-1", "-q:v", "6", "-y", output], { timeout: 15000 }).catch(() => {});
-        try { const b = await fs.promises.readFile(output); if (b.length && b.length <= 19 * 1024 * 1024) frames.push("data:image/jpeg;base64," + b.toString("base64")); } catch {}
+        await execFileAsync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-ss", String(i * 3), "-i", source, "-frames:v", "1", "-vf", "scale=640:-1", "-q:v", "6", "-y", output], { timeout: 12000 }).catch(() => {});
+        try { const b = await fs.promises.readFile(output); if (b.length) frames.push(b); } catch {}
       }
     } else {
       const output = path.join(dir, "image.jpg");
-      await execFileAsync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", source, "-frames:v", "1", "-vf", "scale=1200:1200:force_original_aspect_ratio=decrease", "-q:v", "6", "-y", output], { timeout: 15000 });
-      const b = await fs.promises.readFile(output);
-      if (b.length && b.length <= 19 * 1024 * 1024) frames.push("data:image/jpeg;base64," + b.toString("base64"));
+      await execFileAsync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", source, "-frames:v", "1", "-vf", "scale=1000:1000:force_original_aspect_ratio=decrease", "-q:v", "6", "-y", output], { timeout: 12000 });
+      frames.push(await fs.promises.readFile(output));
     }
-    if (!frames.length) return { status: "skipped", reason: "تعذر استخراج صورة للفحص" };
-    const results = await inspectWithModeration(frames.map(url => ({ type: "image_url", image_url: { url } })));
-    const flagged = results.some(r => {
-      const c = r.categories || {};
-      return Boolean(c.sexual || c["violence/graphic"] || c.hate || c["hate/threatening"]);
-    });
-    return { status: flagged ? "flagged" : "clear", categories: results.map(r => r.categories || {}) };
+    if (!frames.length) return { status: "skipped", reason: "تعذر استخراج صور للفحص" };
+    const results = [];
+    for (const frame of frames) results.push(await classifyImageBuffer(frame));
+    const flagged = results.some(r => r.flagged);
+    return { status: flagged ? "flagged" : "clear", scores: results.map(r => r.scores), model: "NSFWJS local" };
   } finally { await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {}); }
 }
 
@@ -326,7 +331,7 @@ client.on("message", async msg => {
           event("حذف وسائط مخالفة في مجموعة " + chat.name + " — " + JSON.stringify(result.categories));
           await chat.sendMessage("🚫 تم حذف وسائط مخالفة وفق فحص المحتوى.");
         } else if (result.status === "disabled") {
-          event("فحص الوسائط غير مفعّل: أضف OPENAI_API_KEY إلى إعدادات الخدمة.");
+          event("فحص الصور والفيديو متاح عبر NSFWJS المحلي بعد تحميل النموذج.");
         } else if (result.status === "skipped") {
           event("تم تجاوز فحص الوسائط: " + result.reason);
         }
