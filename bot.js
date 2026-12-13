@@ -191,11 +191,19 @@ const isLink = text => /https?:\/\/|www\.|chat\.whatsapp\.com\//i.test(text || "
 const keyFor = (chatId, author) => chatId + ":" + author;
 
 
-const tf = require("@tensorflow/tfjs-node");
-const nsfwjs = require("nsfwjs");
+let tfModule = null;
+let nsfwjsModule = null;
 let nsfwModelPromise = null;
+function getTensorflow() {
+  if (!tfModule) tfModule = require("@tensorflow/tfjs-node");
+  return tfModule;
+}
+function getNsfwjs() {
+  if (!nsfwjsModule) nsfwjsModule = require("nsfwjs");
+  return nsfwjsModule;
+}
 function getNsfwModel() {
-  if (!nsfwModelPromise) nsfwModelPromise = nsfwjs.load().catch(error => {
+  if (!nsfwModelPromise) nsfwModelPromise = getNsfwjs().load().catch(error => {
     nsfwModelPromise = null;
     throw error;
   });
@@ -203,6 +211,7 @@ function getNsfwModel() {
 }
 async function classifyImageBuffer(buffer) {
   const model = await getNsfwModel();
+  const tf = getTensorflow();
   const tensor = tf.node.decodeImage(buffer, 3);
   try {
     const predictions = await model.classify(tensor);
