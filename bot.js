@@ -1,6 +1,12 @@
 const express = require("express");
 const session = require("express-session");
 const QRCode = require("qrcode");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
+const { promisify } = require("util");
+const { execFile } = require("child_process");
+const execFileAsync = promisify(execFile);
 const { Client, LocalAuth } = require("whatsapp-web.js");
 
 const app = express();
@@ -159,6 +165,56 @@ const client = new Client({
 
 const isLink = text => /https?:\/\/|www\.|chat\.whatsapp\.com\//i.test(text || "");
 const keyFor = (chatId, author) => chatId + ":" + author;
+
+async function inspectWithModeration(inputs) {
+  if (!process.env.OPENAI_API_KEY) throw new Error("OPENAI_API_KEY غير مضبوط");
+  const response = await fetch("https://api.openai.com/v1/moderations", {
+    method: "POST",
+    headers: { "Authorization": "Bearer " + process.env.OPENAI_API_KEY, "Content-Type": "application/json" },
+    body: JSON.stringify({ model: "omni-moderation-latest", input: inputs }),
+    signal: AbortSignal.timeout(25000)
+  });
+  if (!response.ok) throw new Error("Moderation API HTTP " + response.status);
+  const data = await response.json();
+  if (!data.results?.length) throw new Error("Moderation API returned no result");
+  return data.results;
+}
+async function inspectMediaMessage(msg) {
+  if (!process.env.OPENAI_API_KEY) return { status: "disabled", reason: "OPENAI_API_KEY غير مضبوط" };
+  const media = await msg.downloadMedia();
+  if (!media?.data || !media.mimetype) return { status: "skipped", reason: "تعذر تنزيل الوسائط" };
+  const mime = media.mimetype.toLowerCase();
+  const isVideo = mime.startsWith("video/");
+  if (!isVideo && !mime.startsWith("image/")) return { status: "skipped", reason: "نوع الوسائط غير مدعوم" };
+  const raw = Buffer.from(media.data, "base64");
+  if (!raw.length || raw.length > 45 * 1024 * 1024) return { status: "skipped", reason: "حجم الوسائط خارج حد الفحص" };
+  const dir = await fs.promises.mkdtemp(path.join(os.tmpdir(), "zd-moderation-"));
+  try {
+    const source = path.join(dir, isVideo ? "source.mp4" : "source.bin");
+    await fs.promises.writeFile(source, raw);
+    const frames = [];
+    if (isVideo) {
+      for (let i = 0; i < 3; i++) {
+        const output = path.join(dir, "frame-" + i + ".jpg");
+        await execFileAsync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-ss", String(i * 3), "-i", source, "-frames:v", "1", "-vf", "scale=640:-1", "-q:v", "6", "-y", output], { timeout: 15000 }).catch(() => {});
+        try { const b = await fs.promises.readFile(output); if (b.length && b.length <= 19 * 1024 * 1024) frames.push("data:image/jpeg;base64," + b.toString("base64")); } catch {}
+      }
+    } else {
+      const output = path.join(dir, "image.jpg");
+      await execFileAsync("ffmpeg", ["-hide_banner", "-loglevel", "error", "-i", source, "-frames:v", "1", "-vf", "scale=1200:1200:force_original_aspect_ratio=decrease", "-q:v", "6", "-y", output], { timeout: 15000 });
+      const b = await fs.promises.readFile(output);
+      if (b.length && b.length <= 19 * 1024 * 1024) frames.push("data:image/jpeg;base64," + b.toString("base64"));
+    }
+    if (!frames.length) return { status: "skipped", reason: "تعذر استخراج صورة للفحص" };
+    const results = await inspectWithModeration(frames.map(url => ({ type: "image_url", image_url: { url } })));
+    const flagged = results.some(r => {
+      const c = r.categories || {};
+      return Boolean(c.sexual || c["violence/graphic"] || c.hate || c["hate/threatening"]);
+    });
+    return { status: flagged ? "flagged" : "clear", categories: results.map(r => r.categories || {}) };
+  } finally { await fs.promises.rm(dir, { recursive: true, force: true }).catch(() => {}); }
+}
+
 async function isGroupAdmin(chat, senderId) {
   const participant = chat.participants?.find(p => p.id?._serialized === senderId);
   return Boolean(participant?.isAdmin || participant?.isSuperAdmin);
@@ -213,33 +269,20 @@ client.on("message", async msg => {
       await chat.sendMessage("🚫 نشر الروابط غير مسموح في هذه المجموعة.");
       return;
     }
-    if (!body.startsWith("!")) return;
-    const [command, ...args] = body.split(/\s+/);
-    if (command === "!help") return sendHelp(chat);
-    if (command === "!links" && admin) {
-      const setting = args[0]?.toLowerCase();
-      if (setting === "on" || setting === "off") {
-        linkFilter.set(msg.from, setting === "on");
-        return chat.sendMessage("تم " + (setting === "on" ? "تفعيل" : "إيقاف") + " منع الروابط.");
-      }
-      return chat.sendMessage("استخدم: !links on أو !links off");
-    }
-    const mentioned = msg.mentionedIds || [];
-    if (["!warn", "!clearwarn", "!kick"].includes(command)) {
-      if (!admin) return chat.sendMessage("هذا الأمر مخصص لمشرفي المجموعة.");
-      if (!mentioned.length) return chat.sendMessage("منشن العضو أولاً ثم أعد الأمر.");
-      for (const target of mentioned) {
-        if (await isGroupAdmin(chat, target)) { await chat.sendMessage("لا يمكن تطبيق الإجراء على مشرف."); continue; }
-        const warningKey = keyFor(msg.from, target);
-        if (command === "!warn") {
-          const count = (warnings.get(warningKey) || 0) + 1; warnings.set(warningKey, count);
-          await chat.sendMessage("⚠️ تم تسجيل إنذار. العدد: " + count);
-        } else if (command === "!clearwarn") {
-          warnings.delete(warningKey); await chat.sendMessage("تم تصفير الإنذارات.");
-        } else {
-          try { await chat.removeParticipants([target]); await chat.sendMessage("تمت إزالة العضو."); }
-          catch { await chat.sendMessage("تعذرت الإزالة. امنح البوت صلاحية مشرف."); }
+    if (msg.hasMedia) {
+      try {
+        const result = await inspectMediaMessage(msg);
+        if (result.status === "flagged") {
+          await msg.delete(true).catch(() => {});
+          event("حذف وسائط مخالفة في مجموعة " + chat.name + " — " + JSON.stringify(result.categories));
+          await chat.sendMessage("🚫 تم حذف وسائط مخالفة وفق فحص المحتوى.");
+        } else if (result.status === "disabled") {
+          event("فحص الوسائط غير مفعّل: أضف OPENAI_API_KEY إلى إعدادات الخدمة.");
+        } else if (result.status === "skipped") {
+          event("تم تجاوز فحص الوسائط: " + result.reason);
         }
+      } catch (scanError) {
+        event("فشل فحص الوسائط ولم يتم حذفها: " + scanError.message);
       }
     }
   } catch (error) { event("خطأ في معالجة رسالة: " + error.message); }
